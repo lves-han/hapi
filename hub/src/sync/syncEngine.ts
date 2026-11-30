@@ -49,6 +49,7 @@ import { EventPublisher, type SyncEventListener } from './eventPublisher'
 import { MachineCache, type Machine } from './machineCache'
 import { MessageService, type RetryIndeterminateMessageResult } from './messageService'
 import { createTitleSuggestionService, type TitleSuggestionService } from './titleSuggestion'
+import { createInputTranslationService, type InputTranslationService } from './inputTranslation'
 import { createPromptTitle } from './promptTitle'
 import { resolveForkBoundary, resolveRewindBoundary, invokedTailSeq, type ResolvedBoundary } from './forkBoundary'
 import { buildForkSessionSummary } from './forkSessionSummary'
@@ -101,6 +102,7 @@ import {
     writeAutoBridgeTransientModelErrorsEnabled
 } from '../config/autoBridgeTransientModelErrors'
 import { getConfiguration } from '../configuration'
+import { getSettingsFile, readSettingsOrThrowCached } from '../config/settings'
 
 type PiResumeAttempt = NonNullable<NonNullable<Session['metadata']>['piResumeAttempt']>
 type PtyResumeAttempt = NonNullable<NonNullable<Session['metadata']>['ptyResumeAttempt']>
@@ -235,6 +237,7 @@ export class SyncEngine {
     private readonly machineCache: MachineCache
     private readonly messageService: MessageService
     private readonly titleSuggestionService: TitleSuggestionService
+    private readonly inputTranslationService: InputTranslationService
     private readonly automaticTitleSuggestionService: AutomaticTitleSuggestionService
     /** Completed turns whose final chat message may still be in transit. */
     private readonly titleTurnCompletedIds = new Set<string>()
@@ -353,11 +356,19 @@ export class SyncEngine {
             }
         })
         this.machineCache = new MachineCache(store, this.eventPublisher)
+        this.inputTranslationService = createInputTranslationService()
         this.messageService = new MessageService(
             store,
             io,
             this.eventPublisher,
-            async (sessionId, updatedAt) => (await this.recordSessionActivity(sessionId, updatedAt))
+            async (sessionId, updatedAt) => (await this.recordSessionActivity(sessionId, updatedAt)),
+            this.inputTranslationService,
+            async () => {
+                const dataDir = this.resolveSettingsDataDir()
+                if (!dataDir) return false
+                const settings = await readSettingsOrThrowCached(getSettingsFile(dataDir))
+                return settings.translateInputByDefault === true
+            }
         )
         this.titleSuggestionService = createTitleSuggestionService(store)
         this.automaticTitleSuggestionService = new AutomaticTitleSuggestionService(
@@ -839,7 +850,11 @@ export class SyncEngine {
         serviceTier?: string | null
         collaborationMode?: CodexCollaborationMode
     }): Promise<void> {
-        const before = this.sessionCache.getSession(payload.sid)
+        const before = this.sessionCache.getSession(payload.sid) ?? (await this.sessionCache.refreshSession(payload.sid))
+        // A buffered keepalive is not a reopen. Hub-archived rows can only be
+        // revived after clearSessionArchiveMetadata; self-archived CLIs keep
+        // their existing reconnect path. Drop before replaying queued prompts.
+        if (before?.metadata?.lifecycleState === 'archived' && before.metadata.archivedBy === 'hub') return
         const wasActive = before?.active === true
         const wasThinking = before?.thinking === true
         if (!wasThinking && payload.thinking === true) {
@@ -1674,6 +1689,19 @@ export class SyncEngine {
         | { outcome: 'run-mismatch' }
     > {
         const result = await this.store.sessionJobs.delete(sessionId, jobKey, expectedRunId)
+        if (result.outcome === 'deleted') {
+            const primary = await this.store.sessionJobs.getPrimaryRunning(sessionId)
+            await this.sessionCache.emitAttachedJobChanged(sessionId, primary)
+        }
+        return result
+    }
+
+    async clearStaleSessionJob(
+        sessionId: string,
+        jobKey: string,
+        observed: { startedAt: number; heartbeatAt: number; runId?: string }
+    ): Promise<{ outcome: 'deleted' } | { outcome: 'changed' }> {
+        const result = await this.store.sessionJobs.clearStale(sessionId, jobKey, observed)
         if (result.outcome === 'deleted') {
             const primary = await this.store.sessionJobs.getPrimaryRunning(sessionId)
             await this.sessionCache.emitAttachedJobChanged(sessionId, primary)
@@ -4182,6 +4210,18 @@ export class SyncEngine {
         return await this.sessionCache.mutateSessionExternalRefs(sessionId, mutate)
     }
 
+    /** Whether a translation provider is configured (drives the web toggle's visibility). */
+    isInputTranslationAvailable(): boolean {
+        return this.inputTranslationService.available
+    }
+
+    async setSessionTranslateInput(sessionId: string, enabled: boolean): Promise<void> {
+        if (enabled && !this.inputTranslationService.available) {
+            throw new Error('Input translation is not configured on this hub')
+        }
+        await this.sessionCache.setSessionTranslateInput(sessionId, enabled)
+    }
+
     async suggestSessionTitle(sessionId: string): Promise<string> {
         return await this.titleSuggestionService.suggestTitle(sessionId)
     }
@@ -4927,7 +4967,7 @@ export class SyncEngine {
         const session = access.session
         const metadata = session.metadata
         if (metadata?.codexRuntime?.kind === 'attached') {
-            return { type: 'error', message: 'Externally attached Codex session: run hapi attach on its machine; owned cold resume is disabled', code: 'resume_unavailable' }
+            return { type: 'error', message: 'Open this Codex session on the owning desktop to sync it, or use hapi attach for a manual bridge. HAPI cannot cold-resume it.', code: 'resume_unavailable' }
         }
         if (!metadata || typeof metadata.path !== 'string' || metadata.path.length === 0) {
             return { type: 'error', message: 'Session metadata missing path', code: 'resume_unavailable' }
@@ -4989,6 +5029,7 @@ export class SyncEngine {
                     updatedAt: session?.updatedAt ?? 0,
                     name: session?.metadata?.name,
                     summary: session?.metadata?.summary?.text,
+                    promptTitle: session?.metadata?.promptTitle,
                     firstUserMessage: (await this.resolveFirstUserMessage(target.sessionId))
                 }
             })))
@@ -6793,6 +6834,14 @@ export class SyncEngine {
         sessionIds?: string[] | null
     }): Promise<ListLocalSessionsRpcResponse> {
         return await this.rpcGateway.listLocalSessionsForMachine(machineId, params)
+    }
+
+    async prepareCursorImportForMachine(
+        machineId: string,
+        uuid: string,
+        workspacePath?: string | null
+    ) {
+        return await this.rpcGateway.prepareCursorImportForMachine(machineId, uuid, workspacePath)
     }
 
     async listCursorModelsForSession(sessionId: string): Promise<RpcListCursorModelsResponse> {

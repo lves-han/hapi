@@ -21,6 +21,7 @@ export async function createPostgresSearchSchema(tx: TransactionSQL): Promise<vo
 
 /** Rebuild derived state inside the same transaction as the schema upgrade. */
 export async function backfillPostgresMessageState(db: PostgresDatabase, tx: TransactionSQL, backfillUserActivity: boolean): Promise<void> {
+    console.log('[Store] Rebuilding PostgreSQL message search index...')
     await db.withTransaction(tx, async () => {
         const latest = new Map<string, number>()
         const injectedTurnUuids = new Set<string>()

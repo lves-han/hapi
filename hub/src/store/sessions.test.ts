@@ -806,6 +806,44 @@ describe('updateSessionMetadata: protocol resume token preservation', () => {
         expect(metadata?.[field]).toBe(value)
     })
 
+    it('preserves agySessionId across a sparse metadata write and clears it on explicit null', async () => {
+        const store = makeStore()
+        const agyId = '7f3c1e9a-2b4d-4c6e-8a1f-5d9b0e3c7a21'
+        const session = await store.sessions.getOrCreateSession(
+            'agy-carry-forward',
+            {
+                path: '/tmp/project',
+                host: 'example',
+                flavor: 'agy',
+                agySessionId: agyId
+            },
+            null,
+            'default'
+        )
+
+        const sparse = await store.sessions.updateSessionMetadata(
+            session.id,
+            { path: '/tmp/project', host: 'example' },
+            session.metadataVersion,
+            'default'
+        )
+        expect(sparse.result).toBe('success')
+        const afterSparse = await getMetadata(store, session.id)
+        expect(afterSparse?.agySessionId).toBe(agyId)
+        expect(afterSparse?.flavor).toBe('agy')
+
+        const refreshed = await store.sessions.getSession(session.id)
+        const cleared = await store.sessions.updateSessionMetadata(
+            session.id,
+            { path: '/tmp/project', host: 'example', agySessionId: null },
+            refreshed?.metadataVersion ?? session.metadataVersion + 1,
+            'default'
+        )
+        expect(cleared.result).toBe('success')
+        const afterClear = (await getMetadata(store, session.id)) as Record<string, unknown> | null
+        expect('agySessionId' in (afterClear ?? {})).toBe(false)
+    })
+
     it('preserves cursorSessionProtocol independently of cursorSessionId', async () => {
         const store = makeStore()
         const session = (await store.sessions.getOrCreateSession(

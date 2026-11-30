@@ -3,8 +3,8 @@ import type { AttachedJob, AttachedJobPatch, AttachedJobUpsert } from '@hapi/pro
 
 import type { StoredSessionJob } from './types'
 import {
+    clearStaleSessionJob,
     deleteSessionJob,
-    getPrimaryRunningJob,
     getPrimaryRunningJobsBySessionIds,
     getSessionJob,
     listSessionJobs,
@@ -14,10 +14,10 @@ import {
     markSessionJobTerminalWakeDelivered,
     clearAbandonedProvisionalWakeClaims,
     listPendingTerminalWakes,
-    toAttachedJob,
     transferSessionJobs,
     upsertSessionJob,
     allocateRemappedJobKey,
+    type ClearStaleSessionJobResult,
     type DeleteSessionJobResult,
     type PatchSessionJobResult,
     type TransferSessionJobsResult,
@@ -40,8 +40,7 @@ export class SessionJobsStore {
     }
 
     async getPrimaryRunning(sessionId: string): Promise<AttachedJob | null> {
-        const job = await this.db.operation(() => getPrimaryRunningJob(this.db, sessionId), false)
-        return job ? toAttachedJob(job) : null
+        return (await this.getPrimaryRunningBySessionIds([sessionId])).get(sessionId) ?? null
     }
 
     getPrimaryRunningBySessionIds(sessionIds: string[]): Promise<Map<string, AttachedJob>> {
@@ -97,6 +96,15 @@ export class SessionJobsStore {
         expectedRunId?: string
     ): Promise<DeleteSessionJobResult> {
         return this.db.operation(() => deleteSessionJob(this.db, sessionId, jobKey, expectedRunId), true)
+    }
+
+    clearStale(
+        sessionId: string,
+        jobKey: string,
+        observed: { startedAt: number; heartbeatAt: number; runId?: string },
+        now?: number
+    ): Promise<ClearStaleSessionJobResult> {
+        return this.db.operation(() => clearStaleSessionJob(this.db, sessionId, jobKey, observed, now), true)
     }
 
     transfer(fromSessionId: string, toSessionId: string): Promise<TransferSessionJobsResult> {

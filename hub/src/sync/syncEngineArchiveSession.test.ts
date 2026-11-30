@@ -67,6 +67,25 @@ describe('SyncEngine.archiveSession runner reaping (#1910)', () => {
         engine = await SyncEngine.create(store, {} as never, new RpcRegistry(), { broadcast() {} } as never)
     })
 
+    it('keeps a hub archive deletable after a late thinking heartbeat, and accepts an explicit reopen', async () => {
+        setKillSessionMissingTarget()
+        for (const reopen of [false, true]) {
+            const id = await insertActiveSession(`late-alive-${reopen}`, undefined, undefined, { startedBy: 'terminal' })
+            await engine.archiveSession(id)
+            await engine.handleSessionAlive({ sid: id, time: Date.now(), thinking: true })
+            expect(cache().getSession(id)?.active).toBe(false)
+            expect(cache().getSession(id)?.thinking).toBe(false)
+            if (reopen) {
+                await cache().clearSessionArchiveMetadata(id)
+                await engine.handleSessionAlive({ sid: id, time: Date.now() })
+                expect(cache().getSession(id)?.active).toBe(true)
+            } else {
+                await engine.deleteSession(id)
+                expect(await store.sessions.getSession(id)).toBeNull()
+            }
+        }
+    })
+
     async function setRewindPhase(id: string, phase: 'reserved' | 'prepared' | 'unknown' | 'rejected'): Promise<void> {
         const current = (await store.sessions.getSession(id))!
         const operation = { operationId: 'archive-guard', nativeSessionId: 'native', workerId: 'worker',

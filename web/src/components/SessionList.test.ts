@@ -3,7 +3,6 @@ import { toSessionSummary, type Session } from '@hapi/protocol'
 import type { SessionSummary } from '@/types/api'
 import { sessionIsUnread } from '@/lib/sessionAttention'
 import {
-    computeOpenSessionTickRatio,
     deduplicateSessionsByAgentId,
     expandSelectedSessionCollapseOverrides,
     groupSessionsByDirectory,
@@ -26,7 +25,6 @@ import {
     prepareSidebarSessions,
     sessionMatchesQuery,
     sessionMatchesSearchMode,
-    shouldShowOpenSessionTick,
     shouldShowPinnedDivider,
     shouldShowSessionInSidebar
 } from './SessionList'
@@ -894,7 +892,7 @@ describe('bucketRunningSessions', () => {
             key: 'batch',
             label: 'batch',
             status: 'running',
-            heartbeatAt: 1,
+            heartbeatAt: Date.now(),
             startedAt: 1,
             updatedAt: 1,
         },
@@ -906,6 +904,27 @@ describe('bucketRunningSessions', () => {
         expect(buckets.jobs).toHaveLength(0)
         expect(buckets.working).toHaveLength(0)
         expect(buckets.pending).toHaveLength(0)
+    })
+
+    it('keeps an archived session in Archived even if its job is still reporting', () => {
+        const archived = { ...withJob, metadata: { path: '/p', lifecycleState: 'archived' } }
+        expect(bucketRunningSessions([archived], 'jobs').jobs).toEqual([])
+        expect(bucketRunningSessions([archived], 'all').jobs).toEqual([])
+        expect(filterSessionsForListStatus([archived], 'active')).toEqual([])
+        const prepared = prepareSidebarSessions([archived])
+        expect(filterSessionsForListStatus(prepared, 'archived')).toEqual([archived])
+    })
+
+    it('removes a stale job from In progress without archiving the session', () => {
+        const stale = { ...withJob, attachedJob: { ...withJob.attachedJob!, heartbeatAt: 1 } }
+        expect(bucketRunningSessions([stale], 'jobs').jobs).toEqual([])
+        expect(filterSessionsForListStatus([stale], 'active')).toEqual([stale])
+        expect(filterSessionsForListStatus([stale], 'archived')).toEqual([])
+    })
+
+    it('keeps a session with another reporting job in progress when its primary meter expires', () => {
+        const mixed = { ...withJob, attachedJob: { ...withJob.attachedJob!, heartbeatAt: 1, latestRunningHeartbeatAt: Date.now() } }
+        expect(bucketRunningSessions([mixed], 'jobs').jobs).toEqual([mixed])
     })
 
     it('puts running attachedJob into jobs under mode jobs', () => {
@@ -1034,7 +1053,7 @@ describe('filterSessionsForListStatus', () => {
         const job = base('job', {
             attachedJob: {
                 key: 'drain', label: 'drain', status: 'running',
-                heartbeatAt: 1, startedAt: 1, updatedAt: 1
+                heartbeatAt: Date.now(), startedAt: 1, updatedAt: 1
             }
         })
         const idle = base('idle')
@@ -1046,93 +1065,11 @@ describe('filterSessionsForListStatus', () => {
         const job = base('job', {
             attachedJob: {
                 key: 'drain', label: 'drain', status: 'running',
-                heartbeatAt: 1, startedAt: 1, updatedAt: 1
+                heartbeatAt: Date.now(), startedAt: 1, updatedAt: 1
             }
         })
         const archived = base('archived')
         const ids = filterSessionsForListStatus([job, archived], 'archived', null).map(s => s.id)
         expect(ids).toEqual(['archived'])
-    })
-})
-
-describe('computeOpenSessionTickRatio', () => {
-    it('maps the row midpoint into the scroll extent as a 0..1 rail ratio', () => {
-        expect(computeOpenSessionTickRatio({
-            scrollHeight: 1000,
-            clientHeight: 400,
-            contentOffsetTop: 200,
-            targetHeight: 40,
-        })).toBeCloseTo(0.22)
-    })
-
-    it('clamps to the rail ends', () => {
-        expect(computeOpenSessionTickRatio({
-            scrollHeight: 1000,
-            clientHeight: 400,
-            contentOffsetTop: -10,
-            targetHeight: 20,
-        })).toBe(0)
-        expect(computeOpenSessionTickRatio({
-            scrollHeight: 1000,
-            clientHeight: 400,
-            contentOffsetTop: 990,
-            targetHeight: 40,
-        })).toBe(1)
-    })
-
-    it('hides when the list does not overflow (no scrollbar)', () => {
-        expect(computeOpenSessionTickRatio({
-            scrollHeight: 300,
-            clientHeight: 400,
-            contentOffsetTop: 40,
-            targetHeight: 40,
-        })).toBeNull()
-    })
-
-    it('hides when the row has no laid-out height', () => {
-        expect(computeOpenSessionTickRatio({
-            scrollHeight: 1000,
-            clientHeight: 400,
-            contentOffsetTop: 200,
-            targetHeight: 0,
-        })).toBeNull()
-    })
-})
-
-describe('shouldShowOpenSessionTick', () => {
-    it('shows only when the open session row is present and not collapsed away', () => {
-        expect(shouldShowOpenSessionTick({
-            selectedSessionId: 's-1',
-            rowFound: true,
-            insideCollapsedPanel: false,
-            tickRatio: 0.4,
-        })).toBe(true)
-    })
-
-    it('hides when nothing is open, the row is missing, collapsed, or the ratio is null', () => {
-        expect(shouldShowOpenSessionTick({
-            selectedSessionId: null,
-            rowFound: true,
-            insideCollapsedPanel: false,
-            tickRatio: 0.4,
-        })).toBe(false)
-        expect(shouldShowOpenSessionTick({
-            selectedSessionId: 's-1',
-            rowFound: false,
-            insideCollapsedPanel: false,
-            tickRatio: 0.4,
-        })).toBe(false)
-        expect(shouldShowOpenSessionTick({
-            selectedSessionId: 's-1',
-            rowFound: true,
-            insideCollapsedPanel: true,
-            tickRatio: 0.4,
-        })).toBe(false)
-        expect(shouldShowOpenSessionTick({
-            selectedSessionId: 's-1',
-            rowFound: true,
-            insideCollapsedPanel: false,
-            tickRatio: null,
-        })).toBe(false)
     })
 })

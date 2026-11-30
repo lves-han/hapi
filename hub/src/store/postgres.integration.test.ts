@@ -6,7 +6,9 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { randomUUID, createHash } from 'node:crypto'
 import { Hono } from 'hono'
+import type { Server } from 'socket.io'
 import type { StorageUsageResponse } from '@hapi/protocol/apiTypes'
+import type { SyncEvent } from '@hapi/protocol/types'
 import type { WebAppEnv } from '../web/middleware/auth'
 import { createStorageRoutes } from '../web/routes/storage'
 import { Store } from './index'
@@ -14,10 +16,15 @@ import { postgresQuery } from './database'
 import { openStore } from './openStore'
 import { RpcRegistry } from '../socket/rpcRegistry'
 import { SyncEngine } from '../sync/syncEngine'
+import { SessionCache } from '../sync/sessionCache'
+import { InputTranslationService } from '../sync/inputTranslation'
+import { MessageService } from '../sync/messageService'
+import type { EventPublisher } from '../sync/eventPublisher'
+import { buildAlreadyImportedCursorIndex } from '../cursor/cursorImportMetadata'
 import { businessTables } from './postgresSchema'
 import { exportPostgres } from './exportPostgres'
 import { readScratchlistAttachmentFile, resolveScratchlistStoragePath, writeScratchlistAttachmentFile } from '../scratchlistAttachments/storage'
-import { AGENT_MESSAGE_PAYLOAD_TYPE, parseHubScratchlistAttachmentPath } from '@hapi/protocol'
+import { AGENT_MESSAGE_PAYLOAD_TYPE, ATTACHED_JOB_STALE_MS, parseHubScratchlistAttachmentPath } from '@hapi/protocol'
 import releases from './fixtures/releases-sqlite.json'
 
 const testUrl = process.env.HAPI_TEST_DATABASE_URL
@@ -930,6 +937,220 @@ describe.skipIf(!testUrl)('PostgreSQL storage and automatic migration', () => {
                     const truncated = await store.messages.truncateMessagesFromLocalId(truncSess.id, 'loc-2', [], bound)
                     expect(truncated.deleted).toBe(1)
                     expect((await store.messages.getAllMessages(truncSess.id)).map((m) => m.localId)).toEqual(['loc-1', 'loc-3'])
+                }
+            } finally {
+                for (const store of stores) await store.close()
+            }
+        })
+    }, 60_000)
+
+    it('matches upstream v0.36.7+ jobs, metadata, cursor-import, stop-time and input-translation behavior on both SQLite and PostgreSQL', async () => {
+        await isolated(async (url, dir, sql) => {
+            const sqliteStore = new Store(':memory:')
+            const pgStore = await openStore({ dbPath: join(dir, 'hapi.db'), dataDir: dir, databaseUrl: url })
+            const stores = [sqliteStore, pgStore]
+            let exportSourceId: string | undefined
+            try {
+                for (const store of stores) {
+                    // 1. sessionJobs reporting-before-stale + latestRunningHeartbeatAt + atomic clearStale
+                    const jobSess = await store.sessions.getOrCreateSession('jobs-parity', { path: '/jobs' }, null, 'default')
+                    const now = Date.now()
+                    for (const [i, key] of ['stale', 'first-live', 'second-live'].entries()) {
+                        await store.sessionJobs.upsert(jobSess.id, key, { label: key, status: 'running', runId: `run-${key}` }, [1, now - 5000, now][i])
+                    }
+                    const primary = await store.sessionJobs.getPrimaryRunning(jobSess.id)
+                    expect(primary).toMatchObject({ key: 'first-live', heartbeatAt: now - 5000, latestRunningHeartbeatAt: now })
+                    expect((await store.sessionJobs.getPrimaryRunningBySessionIds([jobSess.id])).get(jobSess.id) ?? null).toEqual(primary)
+
+                    const staleJob = (await store.sessionJobs.get(jobSess.id, 'stale'))!
+                    expect(await store.sessionJobs.clearStale(jobSess.id, 'first-live', {
+                        startedAt: now - 5000, heartbeatAt: now - 5000, runId: 'run-first-live'
+                    }, now)).toEqual({ outcome: 'changed' })
+                    expect(await store.sessionJobs.clearStale(jobSess.id, 'stale', {
+                        startedAt: staleJob.startedAt + 1, heartbeatAt: staleJob.heartbeatAt, runId: staleJob.runId
+                    }, now)).toEqual({ outcome: 'changed' })
+                    expect(await store.sessionJobs.clearStale(jobSess.id, 'stale', {
+                        startedAt: staleJob.startedAt, heartbeatAt: staleJob.heartbeatAt, runId: 'wrong-run'
+                    }, now)).toEqual({ outcome: 'changed' })
+
+                    await store.sessionJobs.upsert(jobSess.id, 'completed-stale', { label: 'done', status: 'completed', runId: 'run-done' }, 1)
+                    expect(await store.sessionJobs.clearStale(jobSess.id, 'completed-stale', {
+                        startedAt: 1, heartbeatAt: 1, runId: 'run-done'
+                    }, now)).toEqual({ outcome: 'changed' })
+
+                    // Simulate concurrent heartbeat before clearStale
+                    await store.sessionJobs.patch(jobSess.id, 'stale', { detail: 'tick' }, 2)
+                    expect(await store.sessionJobs.clearStale(jobSess.id, 'stale', {
+                        startedAt: staleJob.startedAt, heartbeatAt: staleJob.heartbeatAt, runId: staleJob.runId
+                    }, now)).toEqual({ outcome: 'changed' })
+
+                    const refreshedStale = (await store.sessionJobs.get(jobSess.id, 'stale'))!
+                    expect(await store.sessionJobs.clearStale(jobSess.id, 'stale', {
+                        startedAt: refreshedStale.startedAt, heartbeatAt: refreshedStale.heartbeatAt, runId: refreshedStale.runId
+                    }, 2 + ATTACHED_JOB_STALE_MS + 1)).toEqual({ outcome: 'deleted' })
+                    expect(await store.sessionJobs.get(jobSess.id, 'stale')).toBeNull()
+
+                    // NULL run_id row clearStale parity (tests IS NOT DISTINCT FROM on PostgreSQL)
+                    if (store.backend === 'sqlite') {
+                        store.sqliteDatabase.prepare(
+                            `INSERT INTO session_jobs (session_id, job_key, label, status, run_id, heartbeat_at, started_at, updated_at)
+                             VALUES (?, 'null-run', 'null-run', 'running', NULL, 1, 1, 1)`
+                        ).run(jobSess.id)
+                    } else {
+                        await sql`INSERT INTO session_jobs (session_id, job_key, label, status, run_id, heartbeat_at, started_at, updated_at)
+                                  VALUES (${jobSess.id}, 'null-run', 'null-run', 'running', NULL, 1, 1, 1)`
+                    }
+                    expect(await store.sessionJobs.clearStale(jobSess.id, 'null-run', {
+                        startedAt: 1, heartbeatAt: 1, runId: 'unexpected'
+                    }, now)).toEqual({ outcome: 'changed' })
+                    expect(await store.sessionJobs.clearStale(jobSess.id, 'null-run', {
+                        startedAt: 1, heartbeatAt: 1
+                    }, now)).toEqual({ outcome: 'deleted' })
+                    expect(await store.sessionJobs.get(jobSess.id, 'null-run')).toBeNull()
+
+                    // 2. agySessionId & translateInput metadata carry-forward and clear
+                    const agyId = '7f3c1e9a-2b4d-4c6e-8a1f-5d9b0e3c7a21'
+                    const metaSess = await store.sessions.getOrCreateSession(
+                        'meta-parity',
+                        { path: '/meta', host: 'box', flavor: 'agy', agySessionId: agyId, translateInput: false },
+                        null,
+                        'default'
+                    )
+                    const sparse = await store.sessions.updateSessionMetadata(
+                        metaSess.id,
+                        { path: '/meta', host: 'box' },
+                        metaSess.metadataVersion,
+                        'default'
+                    )
+                    expect(sparse.result).toBe('success')
+                    expect((await store.sessions.getSession(metaSess.id))?.metadata).toMatchObject({
+                        flavor: 'agy',
+                        agySessionId: agyId,
+                        translateInput: false
+                    })
+                    const refreshedMeta = (await store.sessions.getSession(metaSess.id))!
+                    const cleared = await store.sessions.updateSessionMetadata(
+                        metaSess.id,
+                        { path: '/meta', host: 'box', agySessionId: null, translateInput: true },
+                        refreshedMeta.metadataVersion,
+                        'default'
+                    )
+                    expect(cleared.result).toBe('success')
+                    const afterClear = (await store.sessions.getSession(metaSess.id))?.metadata as Record<string, unknown>
+                    expect('agySessionId' in afterClear).toBe(false)
+                    expect(afterClear.translateInput).toBe(true)
+
+                    // 3. buildAlreadyImportedCursorIndex machine & namespace scoping
+                    const curM1 = await store.sessions.getOrCreateSession('cur-m1', {
+                        path: '/cur', host: 'h', flavor: 'cursor', cursorSessionId: 'cur-uuid-1', machineId: 'm1'
+                    }, null, 'default')
+                    await store.sessions.getOrCreateSession('cur-m2', {
+                        path: '/cur', host: 'h', flavor: 'cursor', cursorSessionId: 'cur-uuid-2', machineId: 'm2'
+                    }, null, 'default')
+                    await store.sessions.getOrCreateSession('cur-other-ns', {
+                        path: '/cur', host: 'h', flavor: 'cursor', cursorSessionId: 'cur-uuid-3', machineId: 'm1'
+                    }, null, 'other-ns')
+                    const m1Index = await buildAlreadyImportedCursorIndex(store, 'default', 'm1')
+                    expect([...m1Index.entries()]).toEqual([['cur-uuid-1', curM1.id]])
+
+                    // 4. SessionCache stopTime persistence + setSessionTranslateInput + MessageService translation + FIFO order
+                    const events: SyncEvent[] = []
+                    const publisher = { emit: (event: SyncEvent) => { events.push(event) } } as unknown as EventPublisher
+                    const cache = new SessionCache(store, publisher)
+                    const base = 1_780_000_000_000
+                    const origNow = Date.now
+                    try {
+                        Date.now = () => base - 60_000
+                        const stopSess = await cache.getOrCreateSession('stop-parity', { path: '/stop', host: 'h', flavor: 'claude' }, null, 'default')
+                        Date.now = () => base
+                        await cache.handleSessionAlive({ sid: stopSess.id, time: base, thinking: false })
+                        Date.now = () => base + 10_000
+                        await cache.handleSessionEnd({ sid: stopSess.id, time: base + 10_000 })
+                        expect((await new SessionCache(store, publisher).refreshSession(stopSess.id))?.activeAt).toBe(base + 10_000)
+
+                        Date.now = () => base - 60_000
+                        const expSess = await cache.getOrCreateSession('expire-parity', { path: '/exp', host: 'h', flavor: 'claude' }, null, 'default')
+                        Date.now = () => base
+                        await cache.handleSessionAlive({ sid: expSess.id, time: base, thinking: false })
+                        Date.now = () => base + 31_000
+                        expect(await cache.expireInactive(base + 31_000)).toContain(expSess.id)
+                        expect((await new SessionCache(store, publisher).refreshSession(expSess.id))?.activeAt).toBe(base)
+                    } finally {
+                        Date.now = origNow
+                    }
+
+                    const trSess = await cache.getOrCreateSession('tr-parity', { path: '/tr', host: 'h', flavor: 'claude' }, null, 'default')
+                    await cache.setSessionTranslateInput(trSess.id, true)
+                    expect((await store.sessions.getSession(trSess.id))?.metadata).toMatchObject({ translateInput: true })
+
+                    const makeFakeIo = (): Server => ({
+                        of: () => ({
+                            to: () => ({ emit: () => {}, timeout: () => ({ emit: () => {} }) }),
+                            adapter: { rooms: { get: () => undefined } }
+                        })
+                    } as unknown as Server)
+
+                    let releaseGate!: () => void
+                    const gate = new Promise<void>((resolve) => { releaseGate = resolve })
+                    const okService = new MessageService(
+                        store,
+                        makeFakeIo(),
+                        publisher,
+                        undefined,
+                        new InputTranslationService({
+                            translate: async (text) => {
+                                if (text === '第一条') { await gate; return 'First translated' }
+                                if (text === '第二条') return 'Second translated'
+                                return `EN:${text}`
+                            }
+                        })
+                    )
+                    const p1 = okService.sendMessage(trSess.id, { text: '第一条', localId: 'loc-first' })
+                    const p2 = okService.sendMessage(trSess.id, { text: '第二条', localId: 'loc-second' })
+                    await new Promise((resolve) => setTimeout(resolve, 25))
+                    expect(await store.messages.getMessages(trSess.id, 50)).toHaveLength(0)
+                    releaseGate()
+                    await Promise.all([p1, p2])
+
+                    const failingService = new MessageService(
+                        store,
+                        makeFakeIo(),
+                        publisher,
+                        undefined,
+                        new InputTranslationService({ translate: async () => { throw new Error('provider down') } })
+                    )
+                    await failingService.sendMessage(trSess.id, { text: '保留原文', localId: 'loc-fail' })
+
+                    const msgs = (await store.messages.getMessages(trSess.id, 50)).map((m) => m.content as {
+                        content: { text: string }
+                        meta: Record<string, unknown>
+                    })
+                    expect(msgs.map((m) => m.content.text)).toEqual(['First translated', 'Second translated', '保留原文'])
+                    expect(msgs[0].meta.translatedFrom).toBe('第一条')
+                    expect(msgs[1].meta.translatedFrom).toBe('第二条')
+                    expect(msgs[2].meta.translationFailed).toBe(true)
+
+                    await cache.setSessionTranslateInput(trSess.id, false)
+                    expect((await store.sessions.getSession(trSess.id))?.metadata).toMatchObject({ translateInput: false })
+                    await okService.sendMessage(trSess.id, { text: '不要翻译', localId: 'loc-off' })
+                    const afterOff = (await store.messages.getMessages(trSess.id, 50)).map((m) => m.content as { content: { text: string } })
+                    expect(afterOff.at(-1)?.content.text).toBe('不要翻译')
+
+                    if (store.backend === 'postgres') exportSourceId = trSess.id
+                }
+
+                // 5. Verify reverse export preserves translated messages and translateInput metadata
+                await pgStore.close()
+                const exportedPath = join(dir, 'exported-v36-parity.sqlite')
+                await exportPostgres(url, exportedPath)
+                const exported = new Store(exportedPath)
+                try {
+                    const exportedMsgs = await exported.messages.getMessages(exportSourceId!, 50)
+                    expect(exportedMsgs.map((m) => (m.content as { content: { text: string } }).content.text))
+                        .toEqual(['First translated', 'Second translated', '保留原文', '不要翻译'])
+                    expect((await exported.sessions.getSession(exportSourceId!))?.metadata).toMatchObject({ translateInput: false })
+                } finally {
+                    await exported.close()
                 }
             } finally {
                 for (const store of stores) await store.close()

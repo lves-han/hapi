@@ -594,6 +594,7 @@ it.each([
         ['titleSuggestionAutoAttemptedAt', 1234],
         ['titleSuggestionTurn', { first: false, completed: true }],
         ['promptTitle', 'Forged title'],
+        ['translateInput', true],
         ['jobsAcceptedFromSessionIds', ['foreign-session']],
         ['jobsTransferredToSessionId', 'foreign-session'],
         ['jobKeyRedirects', { 'foreign-session/beets': 'beets.foreign' }],
@@ -619,6 +620,69 @@ it.each([
             expect((await store.sessions.getSessionByNamespace(session.id, 'default'))?.metadata).not.toHaveProperty(field)
         }
     )
+
+    it('rejects malformed waiting without wiping prior metadata (#2616)', async () => {
+        const store = new Store(':memory:')
+        try {
+            const session = await store.sessions.getOrCreateSession('waiting-ingress', {
+                path: '/tmp/project',
+                host: 'h',
+                lifecycleState: 'running',
+                waiting: { since: 1_700_000_000_000, reason: 'watch CI on tip' },
+            }, null, 'default')
+            const socket = new FakeSocket()
+            let reply: { result: string } | undefined
+            registerSessionHandlers(socket as unknown as CliSocketWithData, {
+                store,
+                resolveSessionAccess: async () => ({
+                    ok: true,
+                    value: (await store.sessions.getSessionByNamespace(session.id, 'default')) as StoredSession,
+                }),
+                emitAccessError: () => { throw new Error('unexpected access error') }
+            })
+            await socket.trigger('update-metadata', {
+                sid: session.id,
+                expectedVersion: session.metadataVersion,
+                metadata: {
+                    path: '/tmp/project',
+                    host: 'h',
+                    // Missing required `since` — must fail closed before persist.
+                    waiting: { reason: 'watch CI' },
+                },
+            }, (ack: unknown) => { reply = ack as { result: string } })
+            expect(reply).toEqual({ result: 'error' })
+            expect((await store.sessions.getSessionByNamespace(session.id, 'default'))?.metadata).toMatchObject({
+                path: '/tmp/project',
+                waiting: { since: 1_700_000_000_000, reason: 'watch CI on tip' },
+            })
+        } finally {
+            await store.close()
+        }
+    })
+
+    it('preserves the hub-owned translateInput toggle across CLI metadata replacements', async () => {
+        const store = new Store(':memory:')
+        try {
+            const session = await store.sessions.getOrCreateSession('preserve-translate', {
+                path: '/tmp/project', translateInput: true
+            }, null, 'default')
+            const socket = new FakeSocket()
+            registerSessionHandlers(socket as unknown as CliSocketWithData, {
+                store,
+                resolveSessionAccess: () => ({ ok: true, value: session as StoredSession }),
+                emitAccessError: () => { throw new Error('unexpected access error') }
+            })
+            await socket.trigger('update-metadata', {
+                sid: session.id,
+                expectedVersion: session.metadataVersion,
+                metadata: { path: '/tmp/project', translateInput: false }
+            }, () => {})
+            expect((await store.sessions.getSessionByNamespace(session.id, 'default'))?.metadata)
+                .toMatchObject({ translateInput: true })
+        } finally {
+            await store.close()
+        }
+    })
 
     it.each([1234, null])('preserves Codex import state %s across CLI bootstrap replacements', async (codexImportedAt) => {
         const store = new Store(':memory:')

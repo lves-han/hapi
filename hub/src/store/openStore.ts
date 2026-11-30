@@ -211,12 +211,15 @@ export async function openStore(options: Options): Promise<Store> {
             }
             if (priorSchema < postgresSchemaVersion) {
                 report.phase = 'upgrade-postgresql'
+                const versions = `v${priorSchema} to v${postgresSchemaVersion}`
+                console.log(`[Store] Migrating PostgreSQL schema from ${versions}...`)
                 canonical = new Store(':memory:')
                 const schema = postgresSchema(canonical.sqliteDatabase)
                 await reserved.begin(async tx => {
                     await upgradePostgresSchema(database!, tx, priorSchema, schema)
                     await options.checkpoint?.('upgrade-before-commit')
                 })
+                console.log(`[Store] PostgreSQL schema migration complete (${versions}).`)
             }
             for (const table of businessTables) await reserved.unsafe(`SELECT 1 FROM ${table} LIMIT 0`)
             await reserved.unsafe('SELECT 1 FROM hapi_message_content_search LIMIT 0')

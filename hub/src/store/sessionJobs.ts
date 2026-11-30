@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto'
 import type { Database } from './database'
+import { isAttachedJobStale } from '@hapi/protocol'
 import type { AttachedJob, AttachedJobPatch, AttachedJobStatus, AttachedJobUpsert } from '@hapi/protocol'
 
 import type { StoredSessionJob } from './types'
@@ -95,18 +96,6 @@ export async function getSessionJob(
     return row ? toStored(row) : null
 }
 
-/** Earliest-started `running` job for a session, or null (stable list chrome). */
-export async function getPrimaryRunningJob(db: Database, sessionId: string): Promise<StoredSessionJob | null> {
-    const row = await db.prepare<DbJobRow>(
-        `SELECT ${JOB_COLUMNS}
-         FROM session_jobs
-         WHERE session_id = ? AND status = 'running'
-         ORDER BY started_at ASC, job_key ASC
-         LIMIT 1`
-    ).get(sessionId)
-    return row ? toStored(row) : null
-}
-
 /**
  * Batch primary running jobs for session list enrichment.
  * Returns Map sessionId → AttachedJob.
@@ -126,10 +115,18 @@ export async function getPrimaryRunningJobsBySessionIds(
          ORDER BY started_at ASC, job_key ASC`
     ).all(...sessionIds)
 
+    const now = Date.now()
     for (const row of rows) {
-        // First row per session wins — earliest started_at (stable primary).
-        if (result.has(row.session_id)) continue
-        result.set(row.session_id, toAttachedJob(toStored(row)))
+        const prior = result.get(row.session_id)
+        if (!prior) {
+            result.set(row.session_id, toAttachedJob(toStored(row)))
+            continue
+        }
+        // Prefer the oldest reporting job, keeping the oldest stale record when none report.
+        const primary = isAttachedJobStale(prior, now) && !isAttachedJobStale({ heartbeatAt: row.heartbeat_at }, now)
+            ? toAttachedJob(toStored(row)) : prior
+        primary.latestRunningHeartbeatAt = Math.max(prior.latestRunningHeartbeatAt ?? prior.heartbeatAt, row.heartbeat_at)
+        result.set(row.session_id, primary)
     }
     return result
 }
@@ -473,6 +470,38 @@ export async function deleteSessionJob(
         return { outcome: 'run-mismatch' }
     }
     return { outcome: 'deleted' }
+}
+
+export type ClearStaleSessionJobResult =
+    | { outcome: 'deleted' }
+    | { outcome: 'changed' }
+
+export async function clearStaleSessionJob(
+    db: Database,
+    sessionId: string,
+    jobKey: string,
+    observed: { startedAt: number; heartbeatAt: number; runId?: string },
+    now: number = Date.now()
+): Promise<ClearStaleSessionJobResult> {
+    if (!isAttachedJobStale({ heartbeatAt: observed.heartbeatAt }, now)) {
+        return { outcome: 'changed' }
+    }
+    const result = await db.prepare(
+        `DELETE FROM session_jobs
+         WHERE session_id = ?
+           AND job_key = ?
+           AND status = 'running'
+           AND started_at = ?
+           AND heartbeat_at = ?
+           AND run_id IS ?`
+    ).run(
+        sessionId,
+        jobKey,
+        observed.startedAt,
+        observed.heartbeatAt,
+        observed.runId ?? null
+    )
+    return result.changes > 0 ? { outcome: 'deleted' } : { outcome: 'changed' }
 }
 
 export type SessionJobKeyRedirect = {
